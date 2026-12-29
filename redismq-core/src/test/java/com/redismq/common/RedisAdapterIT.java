@@ -2,13 +2,18 @@ package com.redismq.common;
 
 import com.redismq.common.config.GlobalConfig;
 import com.redismq.common.config.GlobalConfigCache;
+import com.redismq.common.config.NettyConfig;
+import com.redismq.common.config.ProducerConfig;
 import com.redismq.common.connection.RedisMQClientUtil;
 import com.redismq.common.connection.StringRedisTemplateAdapter;
 import com.redismq.common.constant.RedisMQConstant;
 import com.redismq.common.pojo.Client;
 import com.redismq.common.pojo.Message;
+import com.redismq.common.pojo.Queue;
 import com.redismq.core.RedisListenerContainerManager;
 import com.redismq.core.RedisMqClient;
+import com.redismq.core.RedisMQProducer;
+import com.redismq.queue.QueueManager;
 import com.redismq.id.WorkIdGenerator;
 import com.redismq.common.serializer.RedisMQStringMapper;
 import org.junit.After;
@@ -18,6 +23,7 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -109,5 +115,45 @@ public class RedisAdapterIT {
         assertEquals(Collections.singletonList(peer), store.getClients());
         local.registerClient();
         assertEquals(Collections.singletonList(peer), store.getClients());
+    }
+
+    @Test
+    public void produceReadAndAcknowledgeBothKindsOfString() {
+        NettyConfig previousNetty = GlobalConfigCache.NETTY_CONFIG;
+        ProducerConfig previousProducer = GlobalConfigCache.PRODUCER_CONFIG;
+        GlobalConfigCache.NETTY_CONFIG = new NettyConfig();
+        GlobalConfigCache.PRODUCER_CONFIG = new ProducerConfig();
+        RedisMQClientUtil store = new RedisMQClientUtil(adapter);
+        Queue queue = new Queue("roundTrip");
+        queue.setVirtual(1);
+        QueueManager.REDIS_QUEUES.put(queue.getQueueName(), queue);
+        String virtual = queue.getQueueName() + "$0";
+        String storage = RedisMQConstant.getVQueueNameByVQueue(virtual);
+        RedisMQProducer producer = new RedisMQProducer(store, null);
+        producer.init();
+        try {
+            String json = "{\"name\":\"A B\"}";
+            assertTrue(producer.sendMessage("[worker busy]", queue.getQueueName()));
+            assertTrue(producer.sendMessage(json, queue.getQueueName()));
+            List<Message> batch = store.pullMessage(virtual, 0, System.currentTimeMillis(), 0, 2);
+            assertEquals(2, batch.size());
+            assertEquals("[worker busy]", batch.get(0).getBody());
+            assertEquals(json, batch.get(1).getBody());
+            for (Message message : batch) {
+                assertTrue(store.removeMessage(virtual, message.getId()));
+            }
+            assertFalse(redis.hasKey(storage));
+            assertFalse(redis.hasKey(storage + ":body"));
+            assertFalse(redis.hasKey(storage + ":invalid"));
+        } finally {
+            producer.destroy();
+            QueueManager.REDIS_QUEUES.remove(queue.getQueueName());
+            GlobalConfigCache.NETTY_CONFIG = previousNetty;
+            GlobalConfigCache.PRODUCER_CONFIG = previousProducer;
+            redis.delete(storage);
+            redis.delete(storage + ":body");
+            redis.delete(storage + ":invalid");
+            redis.delete(RedisMQConstant.PREFIX + prefix + ":offset:" + queue.getQueueName());
+        }
     }
 }
