@@ -1,7 +1,9 @@
 package com.redismq.common.connection;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.redismq.common.pojo.Message;
 import com.redismq.common.serializer.RedisMQStringMapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -21,6 +23,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+@Slf4j
 public class StringRedisTemplateAdapter implements RedisClient {
     
     private final StringRedisTemplate stringRedisTemplate;
@@ -229,7 +232,7 @@ public class StringRedisTemplateAdapter implements RedisClient {
                 "local data = redis.call('zrangebyscore', KEYS[1],ARGV[1], ARGV[2],'WITHSCORES', 'LIMIT', ARGV[3], ARGV[4]);\n"
                         + "\n" + "local result = {}\n" + "for i=1, #data, 2 do\n"
                         + "    local message = redis.call('hget', KEYS[1] .. ':body',data[i]);\n"
-                        + "    if (message) then\n" + "        table.insert(result,message);\n"
+                        + "    if (message) then\n" + "        table.insert(result,data[i]); table.insert(result,message);\n"
                         + "        table.insert(result,data[i+1]);\n" + "    else\n"
                         + "        redis.call('zrem', KEYS[1],  data[i]);\n" + "    end\n" + "end\n" + "return result;";
         Object[] array = new Object[4];
@@ -237,17 +240,46 @@ public class StringRedisTemplateAdapter implements RedisClient {
         array[1] = max == 0D ? Double.MAX_VALUE : max;
         array[2] = start;
         array[3] = end == 0L ? Long.MAX_VALUE : end;
-        List list = luaList(lua, Collections.singletonList(key), array);
-        Map<Message, Double> newMap = new LinkedHashMap<>();
-        for (int i = 0; i < list.size(); i += 2) {
-            Object msgObj = list.get(i);
-            Message message = RedisMQStringMapper.toBean(msgObj.toString(), Message.class);
-            Object scope = list.get(i + 1);
-            newMap.put(message, Double.valueOf(scope.toString()));
-        }
-        return newMap;
+        Map<Message, Double> messages = new LinkedHashMap<>();
+        boolean moved;
+        do {
+            moved = false;
+            List list = luaList(lua, Collections.singletonList(key), array);
+            for (int i = 0; i < list.size(); i += 3) {
+                String id = list.get(i).toString();
+                String raw = list.get(i + 1).toString();
+                String score = list.get(i + 2).toString();
+                try {
+                    Message message = RedisMQStringMapper.STRING_MAPPER.readValue(raw, Message.class);
+                    if (message != null) {
+                        messages.put(message, Double.valueOf(score));
+                        continue;
+                    }
+                } catch (JsonProcessingException malformed) {
+                    // 旧版本可能把带方括号的文本写成非法 JSON，保留原文供排查。
+                }
+                moved |= quarantine(key, id, raw, score);
+            }
+            // 整页都是坏消息时继续拉取，避免后续正常消息等不到新通知。
+        } while (messages.isEmpty() && moved);
+        return messages;
     }
-    
+
+    private boolean quarantine(String key, String id, String raw, String score) {
+        // 仅移动本次读到的版本，避免覆盖同时发生的修复或重投。
+        String lua = "if redis.call('hget', KEYS[2], ARGV[1]) ~= ARGV[2] "
+                + "or redis.call('zscore', KEYS[1], ARGV[1]) ~= ARGV[3] then return 0 end "
+                + "redis.call('hset', KEYS[3], ARGV[1], ARGV[2]) "
+                + "redis.call('hdel', KEYS[2], ARGV[1]) "
+                + "return redis.call('zrem', KEYS[1], ARGV[1])";
+        Long moved = executeLua(lua, Arrays.asList(key, key + ":body", key + ":invalid"), id, raw, score);
+        if (Long.valueOf(1).equals(moved)) {
+            log.error("RedisMQ quarantined invalid message queue={} id={} score={}", key, id, score);
+            return true;
+        }
+        return false;
+    }
+
     @Override
     public List luaList(String lua, List<String> keys, Object[] args) {
         String[] array = Arrays.stream(args).filter(Objects::nonNull).map(RedisMQStringMapper::toJsonStr)

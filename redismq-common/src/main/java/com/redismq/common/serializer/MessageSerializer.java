@@ -31,7 +31,6 @@ public class MessageSerializer extends StdSerializer<Message> {
         if (message.getBody() instanceof String) {
             String bodyStr = message.getBody().toString();
             if (JsonSerializerUtil.isJson(bodyStr)) {
-                bodyStr = removeAll(bodyStr, '\r', '\n', ' ');
                 jsonGenerator.writeFieldName("body");
                 jsonGenerator.writeRawValue(bodyStr);
             } else {
