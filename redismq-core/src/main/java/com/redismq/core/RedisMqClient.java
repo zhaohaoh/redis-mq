@@ -97,6 +97,7 @@ public class RedisMqClient {
      * 是否订阅消息
      */
     private boolean isSub;
+    private volatile boolean closed;
     
     public RedisMqClient(RedisMQClientUtil redisMQStoreUtil, RedisListenerContainerManager redisListenerContainerManager,
             RebalanceImpl rebalance,String applicationName,WorkIdGenerator workIdGenerator) {
@@ -121,7 +122,10 @@ public class RedisMqClient {
     }
     
     
-    public void registerClient() {
+    public synchronized void registerClient() {
+        if (closed) {
+            return;
+        }
         if (workId == null){
             workId = workIdGenerator.getSnowId();
             List<Client> clients = redisMQStoreUtil.getClients();
@@ -131,7 +135,8 @@ public class RedisMqClient {
                 try {
                     Thread.sleep(1000L);
                 } catch (InterruptedException e) {
-                    e.printStackTrace();
+                    Thread.currentThread().interrupt();
+                    return;
                 }
                 workId = workIdGenerator.getSnowId();
             }
@@ -164,18 +169,26 @@ public class RedisMqClient {
     }
     
     public void destory() {
-        //停止任务
-        redisMQStoreUtil.removeClient(clientId);
-        redisListenerContainerManager.stopAll();
+        // 和注册共用监视器，等待已开始的心跳完成，并阻止迟到的重平衡再次注册。
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+        }
+        registerThread.shutdownNow();
+        rebalanceThread.shutdownNow();
+        try {
+            redisMQStoreUtil.removeClient(clientId);
+        } finally {
+            redisListenerContainerManager.stopAll();
+        }
         publishRebalance();
-        log.info("redismq client remove currentVirtualQueues:{} ", QueueManager.getCurrentVirtualQueues());
     }
-    
+
     public void start() {
-        // 清理所有客户端
-        removeAllClient();
-        // 当前客户端暂时监听所有队列  等待下次重平衡所有队列.防止新加入客户端时.正好有客户端退出.而出现有几个队列在1分钟内没有客户端监听的情况 doReblance已经注册
-        //        registerClient();
+        // 启动只清理过期成员，不能移除同一命名空间里的在线客户端。
+        removeExpireClients();
         // 先订阅平衡消息,以免平衡的消息没有收到
         rebalanceSubscribe();
         // 订阅服务器消息
@@ -209,8 +222,7 @@ public class RedisMqClient {
                 rebalance();
                 // 消费锁是30秒 这个值和消费所相关联
                 // 延时指定消费锁锁定的时间再去重新拉取一次消息,防止服务下线重启导致的消息没有被其他队列消费的问题
-                new ScheduledThreadPoolExecutor(1)
-                        .schedule(this::repush, GLOBAL_CONFIG.virtualLockTime, TimeUnit.SECONDS);
+                rebalanceThread.schedule(this::repush, GLOBAL_CONFIG.virtualLockTime, TimeUnit.SECONDS);
             }
         }
     }
@@ -219,26 +231,23 @@ public class RedisMqClient {
      * 平衡
      */
     public void rebalance() {
-        // 发布重平衡 会让其他服务暂停拉取消息
-        publishRebalance();
-        // 在执行重平衡.当前服务暂停重新分配拉取消息 放到注册客户端中
-        doRebalance();
+        doRebalance(true);
     }
-    
-    
-    /**
-     * 暂停消息分配.重新负载均衡后.重新拉取消息
-     */
+
     public void doRebalance() {
-        registerClient();
-        redisListenerContainerManager.pauseAll();
-        //临时解决重平衡问题.这里主要是因为有可能出现某些客户端还没注册进来 ，等200毫秒等他们都注册进来。不是好方法但是行得通。主要是这个时间不好确定。
-        // 如果redis有延迟那么重平衡就有问题，那么后果就是消息分配不平均
-        try {
-            Thread.sleep(200L);
-        } catch (InterruptedException e) {
-            e.printStackTrace();
+        doRebalance(false);
+    }
+
+    private synchronized void doRebalance(boolean notifyPeers) {
+        if (closed) {
+            return;
         }
+        // 先写入成员，再通知其他节点获取同一份订阅关系。
+        registerClient();
+        if (notifyPeers) {
+            publishRebalance();
+        }
+        redisListenerContainerManager.pauseAll();
         rebalance.rebalance(allClient(), clientId);
         repush();
     }
@@ -252,6 +261,9 @@ public class RedisMqClient {
      * 重平衡时对任务重新进行拉取
      */
     public void repush() {
+        if (closed) {
+            return;
+        }
         Map<String, List<String>> queues = QueueManager.getCurrentVirtualQueues();
         boolean isEmpty = queues.values().stream().allMatch(CollectionUtils::isEmpty);
         

@@ -27,6 +27,7 @@ import static com.redismq.common.constant.GlobalConstant.DELAY_BLOCKING_QUEUE_SI
 import static com.redismq.common.constant.GlobalConstant.THREAD_NUM_MAX;
 import static com.redismq.common.constant.RedisMQConstant.getVirtualQueueLock;
 import static com.redismq.common.constant.StateConstant.RUNNING;
+import static com.redismq.common.constant.StateConstant.STOP;
 import static com.redismq.queue.QueueManager.INVOKE_VIRTUAL_QUEUES;
 
 
@@ -138,6 +139,7 @@ public class RedisListenerContainerManager {
                     container.start(virtualName, System.currentTimeMillis());
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    return;
                 } catch (Exception e) {
                     log.error("RedisListener take queue error", e);
                 }
@@ -160,6 +162,7 @@ public class RedisListenerContainerManager {
                     container.start(pushMessage.getQueue(), pushMessage.getTimestamp());
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    return;
                 } catch (Exception e) {
                     log.error("DelayRedisListener take queue error", e);
                 }
@@ -183,6 +186,7 @@ public class RedisListenerContainerManager {
      * 全部停止 RedisListenerContainer.start方法中会自动退出并且删除redis的key
      */
     public void stopAll() {
+        state = STOP;
         redisListenerContainerMap.values().forEach(r -> {
             r.stop();
             List<String> list = new ArrayList<>();

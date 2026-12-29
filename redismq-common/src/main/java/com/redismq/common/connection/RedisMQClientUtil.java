@@ -105,7 +105,14 @@ public class RedisMQClientUtil {
      * 删除客户端
      */
     public void removeClient(String clientId) {
-        redisClient.zRemove(getClientCollection(), clientId);
+        // ZSET 成员是完整的注册信息，保留订阅队列及其顺序才能匹配原值。
+        Object[] members = getClients().stream().filter(c -> c.getClientId().equals(clientId)).toArray();
+        if (members.length > 0) {
+            Long removed = redisClient.zRemove(getClientCollection(), members);
+            if (removed == null || removed != members.length) {
+                log.warn("RedisMQ client removal id={} expected={} removed={}", clientId, members.length, removed);
+            }
+        }
     }
     
     

@@ -7,7 +7,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.CollectionUtils;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -31,17 +35,29 @@ public class RebalanceImpl {
         返回监听的队列
      */
     public void rebalance(List<Client> clients, String clientId) {
-        if (CollectionUtils.isEmpty(clients)) {
-            log.warn("rebalance get clients is empty");
-            return;
-        }
-       
         List<String> allQueues = QueueManager.getLocalQueues();
+        Collections.sort(allQueues);
+        Map<List<String>, Integer> nextStart = new HashMap<>();
         for (String queue : allQueues) {
-            //获取每个客户端各自维护的队列列表 获得存在订阅该队列的有效客户端
-            List<String> clientIds = clients.stream().filter(c -> c.getQueues() != null && c.getQueues().contains(queue))
-                    .map(Client::getClientId).collect(Collectors.toList());
+            if (CollectionUtils.isEmpty(clients)) {
+                putCurrentVirtualQueues(queue, Collections.emptyList());
+                continue;
+            }
+            List<String> subscribers = clients.stream()
+                    .filter(c -> c.getQueues() != null && c.getQueues().contains(queue))
+                    .map(Client::getClientId).distinct().sorted().collect(Collectors.toList());
+            if (!subscribers.contains(clientId)) {
+                putCurrentVirtualQueues(queue, Collections.emptyList());
+                continue;
+            }
             List<String> virtualQueues = QueueManager.getLocalVirtualQueues(queue);
+            List<String> clientIds = new ArrayList<>(subscribers);
+            if (allocateMessageQueueStrategy instanceof AllocateMessageQueueAveragely) {
+                // 同一组订阅者看到相同的队列顺序，下一队列从本次余量之后开始分配。
+                int offset = nextStart.getOrDefault(subscribers, 0);
+                Collections.rotate(clientIds, -offset);
+                nextStart.put(subscribers, (offset + virtualQueues.size()) % subscribers.size());
+            }
             List<String> vQueues = allocateMessageQueueStrategy.allocate(clientId, virtualQueues, clientIds);
             putCurrentVirtualQueues(queue, vQueues);
         }
