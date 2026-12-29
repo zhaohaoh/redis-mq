@@ -119,6 +119,12 @@ public class ListenerCapacityTest {
             assertTrue(next.await(2, TimeUnit.SECONDS));
             assertEquals(AckMode.AUTO.equals(ackMode) ? 1 : 2, store.nextSize);
             pull.get(2, TimeUnit.SECONDS);
+            if (AckMode.AUTO.equals(ackMode)) {
+                // 拉空后由下一次通知重新进入 pull，慢任务仍在执行。
+                store.nextSize = -1;
+                container.pull("Q$0");
+                assertEquals(1, store.nextSize);
+            }
         } finally {
             fast.countDown();
             slow.countDown();

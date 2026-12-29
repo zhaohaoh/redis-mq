@@ -19,13 +19,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CompletionService;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorCompletionService;
-import java.util.concurrent.Future;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +52,8 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
     private volatile ScheduledFuture<?> scheduledFuture;
     
     private final ThreadPoolExecutor work;
+    // 单次拉空不会结束已提交的消费任务，同一分片在后续拉取时复用剩余名额。
+    private final ConcurrentHashMap<String, Semaphore> slotsByQueue = new ConcurrentHashMap<>();
     private long lastOffset = 0;
     /**
      * 停止
@@ -115,32 +115,19 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
      */
     public Set<Long> pull(String queueName) {
         Set<Long> delayTimes = new LinkedHashSet<>();
-        CompletionService<Boolean> completions = new ExecutorCompletionService<>(work);
-        int pending = 0;
-        boolean waitForBatch = delay || AckMode.MAUAL.equals(ackMode);
+        Semaphore slots = slotsByQueue.computeIfAbsent(queueName, name -> new Semaphore(maxConcurrency));
+        // 手动确认和延时消息在上批完成前仍可能被读到，必须等所有名额归还。
+        int required = delay || AckMode.MAUAL.equals(ackMode) ? maxConcurrency : 1;
         while (isRunning()) {
+            int reserved = 0;
             try {
-                // 按完成顺序回收名额。等待超时只重新检查状态，仍在执行的任务继续占位。
-                Future<Boolean> done = completions.poll();
-                if (done == null && (pending >= maxConcurrency || (waitForBatch && pending > 0))) {
-                    done = completions.poll(GLOBAL_CONFIG.getTaskTimeout(), TimeUnit.MILLISECONDS);
-                    if (done == null) {
-                        log.warn("RedisMQ waiting for consumers queue={} pending={}", queueName, pending);
-                        continue;
-                    }
-                }
-                if (done != null) {
-                    pending--;
-                    try {
-                        done.get();
-                    } catch (ExecutionException ex) {
-                        log.error("RedisMQ consumer failed queue={}", queueName, ex.getCause());
-                    }
+                if (!slots.tryAcquire(required, GLOBAL_CONFIG.getTaskTimeout(), TimeUnit.MILLISECONDS)) {
+                    log.warn("RedisMQ waiting for consumers queue={} available={}", queueName, slots.availablePermits());
                     continue;
                 }
-                int pullSize = maxConcurrency - pending;
+                reserved = required + slots.drainPermits();
                 long pullTime = System.currentTimeMillis();
-                List<Message> messages = redisMQClientUtil.pullMessage(queueName, 0,pullTime, 0, pullSize);
+                List<Message> messages = redisMQClientUtil.pullMessage(queueName, 0, pullTime, 0, reserved);
                 if (CollectionUtils.isEmpty(messages)) {
                 
                     //响应中断
@@ -206,8 +193,16 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
                 }
                 
                 for (RedisListenerCallable callableInvoke : callableInvokes) {
-                    completions.submit(callableInvoke);
-                    pending++;
+                    work.execute(() -> {
+                        try {
+                            callableInvoke.call();
+                        } catch (RuntimeException e) {
+                            log.error("RedisMQ consumer failed queue={}", queueName, e);
+                        } finally {
+                            slots.release();
+                        }
+                    });
+                    reserved--;
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -225,6 +220,11 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
                         Thread.currentThread().interrupt();
                         break;
                     }
+                }
+            } finally {
+                // 拉空、过滤消息或拉取异常时，归还没有交给消费任务的名额。
+                if (reserved > 0) {
+                    slots.release(reserved);
                 }
             }
         }
