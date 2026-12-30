@@ -4,13 +4,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  */
 public class MessageFuture {
     private Message message;
     private long timeout;
-    private long start = System.currentTimeMillis();
+    private final long start = System.nanoTime();
+    private final AtomicBoolean pending = new AtomicBoolean(true);
     private transient CompletableFuture<Object> origin = new CompletableFuture<>();
 
     /**
@@ -19,7 +21,20 @@ public class MessageFuture {
      * @return the boolean
      */
     public boolean isTimeout() {
-        return System.currentTimeMillis() - start > timeout;
+        return remainingNanos() <= 0;
+    }
+
+    public long remainingNanos() {
+        return TimeUnit.MILLISECONDS.toNanos(timeout) - (System.nanoTime() - start);
+    }
+
+    // 发送线程与等待方只能有一方取得尚未发出的消息。
+    public boolean tryStartSend() {
+        return !isTimeout() && pending.compareAndSet(true, false);
+    }
+
+    public boolean cancelBeforeSend() {
+        return pending.compareAndSet(true, false);
     }
 
     /**
@@ -41,7 +56,7 @@ public class MessageFuture {
         } catch (ExecutionException e) {
             throw new ExecutionException("Should not get results in a multi-threaded environment", e);
         } catch (TimeoutException e) {
-            throw new TimeoutException(String.format("%s ,cost: %d ms", e.getMessage(), System.currentTimeMillis() - start));
+            throw new TimeoutException(String.format("%s ,cost: %d ms", e.getMessage(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)));
         }
 
         if (result instanceof RuntimeException) {

@@ -52,12 +52,10 @@ import static com.redismq.common.constant.GlobalConstant.SPLITE;
 //Bean的后置处理器切入点
 public class RedisMqAnnotationBeanPostProcessor implements BeanPostProcessor, Ordered, ApplicationContextAware, SmartLifecycle, DisposableBean {
     protected final Log logger = LogFactory.getLog(getClass());
-    private volatile boolean isRunning = false;
+    private volatile RedisMqClient runningClient;
     private ApplicationContext applicationContext;
     private final Set<Class<?>> nonAnnotatedClasses = Collections.newSetFromMap(new ConcurrentHashMap<>(64));
     private final Map<String, List<RedisListenerEndpoint>> redisListenerEndpointMap = new ConcurrentHashMap<>();
-    //    为了让RedisMQAutoConfiguration加载执行init方法
-//    private RedisMqClient redisMqClient;
 
 
     //bean初始化后的回调方法 查找出RedisListener注解标记的类
@@ -177,12 +175,10 @@ public class RedisMqAnnotationBeanPostProcessor implements BeanPostProcessor, Or
         RedisMqClient redisMqClient = applicationContext.getBean(RedisMqClient.class);
         this.registryBeanQueue();
         redisMqClient.getAllQueue().forEach(QueueManager::registerRedisQueue);
-        if (!CollectionUtils.isEmpty(QueueManager.getLocalQueues())) {
-            isRunning = this.createContainer();
-            //如果没有创建容器说明是生产者，生产者不启动监听配置
-            if (isRunning) {
-                redisMqClient.start();
-            }
+        // 仅消费端启动监听，保留实例供 Spring 停机时注销。
+        if (!CollectionUtils.isEmpty(QueueManager.getLocalQueues()) && createContainer()) {
+            runningClient = redisMqClient;
+            redisMqClient.start();
         }
     }
 
@@ -231,17 +227,18 @@ public class RedisMqAnnotationBeanPostProcessor implements BeanPostProcessor, Or
     }
 
     @Override
-    public void stop() {
-        if (!CollectionUtils.isEmpty(QueueManager.getLocalQueues())) {
-            RedisMqClient redisMqClient = applicationContext.getBean(RedisMqClient.class);
-            redisMqClient.destory();
-            isRunning = false;
+    public synchronized void stop() {
+        // Spring 可能先调用 stop 再调用 destroy，此时不能从容器重新获取 Bean。
+        RedisMqClient client = runningClient;
+        if (client != null) {
+            runningClient = null;
+            client.destory();
         }
     }
 
     @Override
     public boolean isRunning() {
-        return isRunning;
+        return runningClient != null;
     }
 
     @Override

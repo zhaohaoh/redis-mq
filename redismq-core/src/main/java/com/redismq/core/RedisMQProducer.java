@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
@@ -68,15 +69,12 @@ public class RedisMQProducer {
     
     private List<ProducerInterceptor> producerInterceptors;
     
-    private final BlockingQueue<Message> basket = new LinkedBlockingQueue<>(PRODUCER_CONFIG.getProducerBasketSize());
+    private final BlockingQueue<MessageFuture> basket = new LinkedBlockingQueue<>(PRODUCER_CONFIG.getProducerBasketSize());
     
     private SeataUtil seataUtil;
     
-    private final Object mergeLock = new Object();
-    
     private final int MAX_MERGE_SEND_MILLS = GlobalConfigCache.NETTY_CONFIG.getMaxMergeSendMills();
     
-    private boolean isSending = false;
     
     private final ScheduledExecutorService timerExecutor = new ScheduledThreadPoolExecutor(1);
     
@@ -112,12 +110,9 @@ public class RedisMQProducer {
         timerExecutor.scheduleAtFixedRate(() -> {
             for (Map.Entry<String, MessageFuture> entry : FUTURES.entrySet()) {
                 MessageFuture future = entry.getValue();
-                if (future.isTimeout()) {
-                    FUTURES.remove(entry.getKey());
-                    Message rpcMessage = future.getMessage();
-                    future.setResultMessage(new TimeoutException(
-                            String.format("msgId: %s ,msgType: %s ,msg: %s ,request timeout", rpcMessage.getId(),
-                                    rpcMessage.getBody().toString())));
+                String id = entry.getKey();
+                if (future.isTimeout() && FUTURES.remove(id, future)) {
+                    future.setResultMessage(new TimeoutException("RedisMQ send timeout, msgId=" + id));
                 }
             }
         }, 5000, 5000, TimeUnit.MILLISECONDS);
@@ -260,44 +255,39 @@ public class RedisMQProducer {
      * @return boolean
      */
     private boolean sendOffMessage(Message message) {
-        message.setId(MsgIDGenerator.generateIdStr());
-        
-        long timeoutMillis = PRODUCER_CONFIG.getSendMaxTimeout();
-        
-        MessageFuture messageFuture = new MessageFuture();
-        messageFuture.setMessage(message);
-        messageFuture.setTimeout(timeoutMillis);
-        FUTURES.put(message.getId(), messageFuture);
-        
-        //队列满了的话阻塞等待
+        String id = MsgIDGenerator.generateIdStr();
+        message.setId(id);
+        MessageFuture future = new MessageFuture();
+        future.setMessage(message);
+        future.setTimeout(PRODUCER_CONFIG.getSendMaxTimeout());
+        FUTURES.put(id, future);
         try {
-            basket.put(message);
-        } catch (InterruptedException e) {
-        }
-        
-        if (!isSending) {
-            synchronized (mergeLock) {
-                mergeLock.notifyAll();
+            // 入队和等待回执共用同一个截止时间。
+            if (!basket.offer(future, future.remainingNanos(), TimeUnit.NANOSECONDS)) {
+                throw new TimeoutException("RedisMQ producer basket full");
             }
-        }
-        
-        //同步阻塞等待响应结果
-        
-        try {
-            Object result = messageFuture.get(timeoutMillis, TimeUnit.MILLISECONDS);
-            if (result != null && result.equals(true)) {
+            Object result = future.get(future.remainingNanos(), TimeUnit.NANOSECONDS);
+            if (Boolean.TRUE.equals(result)) {
                 return true;
-            } else if (result instanceof Exception) {
-                throw (Exception) result;
-            } else {
-                throw new RedisMqException("doSendMessage  result :" + result);
             }
-        } catch (Exception exx) {
-            log.error("doSendMessage wait response error message:  :{} error:{} ", message, exx.getMessage());
-            throw new RedisMqException("doSendMessage ", exx);
+            throw new RedisMqException("Unexpected send result: " + result);
+        } catch (InterruptedException | TimeoutException e) {
+            boolean cancelled = future.cancelBeforeSend();
+            if (cancelled) {
+                basket.remove(future);
+            }
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            String state = cancelled ? "cancelled before dispatch" : "delivery unknown";
+            throw new RedisMqException("RedisMQ send " + state + ", msgId=" + id, e);
+        } catch (ExecutionException | RuntimeException e) {
+            throw new RedisMqException("RedisMQ send failed, msgId=" + id, e);
+        } finally {
+            FUTURES.remove(id, future);
         }
     }
-    
+
     /**
      * 真实发送消息核心方法
      */
@@ -331,19 +321,6 @@ public class RedisMQProducer {
         doSendMessage(mergedWarpMessage);
     }
     
-    private void afterSend(List<Message> messageList, Boolean success) {
-        //发送完成回调
-        if (success == null) {
-            onFail(messageList, new RedisMqException("success is null"));
-        } else {
-            if (success) {
-                afterSend(messageList);
-            } else {
-                onFail(messageList, new QueueFullException("RedisMQ Producer Queue Full"));
-            }
-        }
-    }
-    
     //底层发送redis消息
     private boolean doSendMessage(MergedWarpMessage mergedWarpMessage) {
         List<Message> messages = mergedWarpMessage.getMessages();
@@ -361,7 +338,7 @@ public class RedisMQProducer {
         //消息详情key名字
         list.add(pushMessage.getQueue());
         list.add(pushMessage.getQueue() + ":body");
-        Long size = -2L;
+        Long size = null;
         
         //第一个参数是发布订阅的消息
         List<Object> paramsList = new ArrayList<>();
@@ -377,32 +354,35 @@ public class RedisMQProducer {
         }
         Object[] objects = paramsList.toArray();
         
-        int count = 0;
-        boolean success = false;
-        while (size == null || count < PRODUCER_CONFIG.producerRetryCount) {
+        int limit = Math.max(1, PRODUCER_CONFIG.producerRetryCount);
+        for (int attempt = 1; attempt <= limit; attempt++) {
             size = redisMQClientUtil.executeLua(lua, list, objects);
-            if (size == null || size < 0) {
-                try {
-                    Thread.sleep(PRODUCER_CONFIG.producerRetrySleep);
-                } catch (InterruptedException ignored) {
-                }
-                count++;
-                log.warn("RedisMQ sendMessage retry");
-            } else {
+            if (size != null && size >= 0) {
                 if (PRODUCER_CONFIG.printProducerLog) {
-                    log.info("RedisMQ sendMessage success  message:{}", RedisMQStringMapper.toJsonStr(paramsList));
+                    log.info("RedisMQ sendMessage success message:{}", RedisMQStringMapper.toJsonStr(paramsList));
                 }
-                //发布订阅
-                redisMQClientUtil.publishPullMessage(pushMessage);
-                success = true;
+                // 消息已落入 Redis，通知失败不能让调用方误以为需要重发消息。
+                try {
+                    redisMQClientUtil.publishPullMessage(pushMessage);
+                } catch (RuntimeException e) {
+                    log.error("RedisMQ stored messages but failed to notify queue={}", pushMessage.getQueue(), e);
+                }
                 break;
             }
+            if (attempt == limit) {
+                break;
+            }
+            log.warn("RedisMQ sendMessage retry queue={} result={} attempt={}/{}",
+                    pushMessage.getQueue(), size, attempt, limit);
+            try {
+                Thread.sleep(PRODUCER_CONFIG.producerRetrySleep);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RedisMqException("RedisMQ retry interrupted", e);
+            }
         }
-        
-        if (!success) {
-            log.error("RedisMQ Producer Queue Full");
-        }
-        
+        boolean success = size != null && size >= 0;
+
         // 如果是异步确认
         if (PRODUCER_CONFIG.getProductAck().equals(ProducerAck.ASYNC)) {
             for (Message message : messages) {
@@ -420,7 +400,6 @@ public class RedisMQProducer {
                     }
                 }
             }
-            setResults(messages, success ? true : new QueueFullException("RedisMQ Producer Queue Full"));
         } else {
             //同步确认
             if (remotingClient != null) {
@@ -436,11 +415,19 @@ public class RedisMQProducer {
                     }
                 }
             }
-            setResults(messages, success ? true : new QueueFullException("RedisMQ Producer Queue Full"));
         }
         
-        // 发送后钩子函数
-        afterSend(messages, success);
+        if (success) {
+            setResults(messages, true);
+            afterSend(messages);
+        } else {
+            RuntimeException failure = size == null
+                    ? new RedisMqException("RedisMQ Lua returned null, delivery unknown")
+                    : new QueueFullException("RedisMQ Producer Queue Full");
+            log.error("RedisMQ send failed queue={} attempts={} reason={}", pushMessage.getQueue(), limit, failure.getMessage());
+            setResults(messages, failure);
+            onFail(messages, failure);
+        }
         
         return success;
     }
@@ -577,23 +564,20 @@ public class RedisMQProducer {
         
         @Override
         public void run() {
-            while (true) {
-                synchronized (mergeLock) {
-                    try {
-                        mergeLock.wait(MAX_MERGE_SEND_MILLS);
-                    } catch (InterruptedException e) {
-                    }
+            while (!mergeSendExecutorService.isShutdown() || !basket.isEmpty()) {
+                MessageFuture next;
+                try {
+                    next = basket.poll(Math.max(1, MAX_MERGE_SEND_MILLS), TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
                 }
-                
-                isSending = true;
-                
+                if (next == null) {
+                    continue;
+                }
                 Map<String, MergedWarpMessage> map = new HashMap<>();
-                
-                while (!basket.isEmpty()) {
-                    Message msg = basket.poll();
-                    if (msg == null) {
-                        continue;
-                    }
+                do {
+                    Message msg = next.getMessage();
                     MergedWarpMessage mergedWarpMessage = map
                             .computeIfAbsent(msg.getVirtualQueueName(), a -> new MergedWarpMessage());
                     List<Message> messages = mergedWarpMessage.getMessages();
@@ -602,10 +586,17 @@ public class RedisMQProducer {
                     if (messages.size() >= PRODUCER_CONFIG.producerMaxBatchSize) {
                         break;
                     }
-                }
-                
+                } while ((next = basket.poll()) != null);
                 map.forEach((queue, mergeMsg) -> {
                     try {
+                        // 同一轮中其他队列可能耗时很久，实际派发前再逐条确认。
+                        mergeMsg.getMessages().removeIf(msg -> {
+                            MessageFuture future = FUTURES.get(msg.getId());
+                            return future == null || !future.tryStartSend();
+                        });
+                        if (mergeMsg.getMessages().isEmpty()) {
+                            return;
+                        }
                         PushMessage pushMessage = new PushMessage();
                         pushMessage.setQueue(queue);
                         pushMessage.setTimestamp(0L);
@@ -626,9 +617,7 @@ public class RedisMQProducer {
                             }
                         }
                     }
-                    ;
                 });
-                isSending = false;
             }
         }
     }

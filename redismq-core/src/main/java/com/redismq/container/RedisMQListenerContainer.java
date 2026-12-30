@@ -19,10 +19,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.Future;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -51,12 +52,15 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
     private volatile ScheduledFuture<?> scheduledFuture;
     
     private final ThreadPoolExecutor work;
+    // 单次拉空不会结束已提交的消费任务，同一分片在后续拉取时复用剩余名额。
+    private final ConcurrentHashMap<String, Semaphore> slotsByQueue = new ConcurrentHashMap<>();
     private long lastOffset = 0;
     /**
      * 停止
      */
     @Override
     public void doStop() {
+        lifeExtensionThread.shutdownNow();
         work.shutdown();
         delayTimeoutTaskManager.stop();
         try {
@@ -111,41 +115,25 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
      */
     public Set<Long> pull(String queueName) {
         Set<Long> delayTimes = new LinkedHashSet<>();
-        List<Future<Boolean>> futures = new ArrayList<>();
+        Semaphore slots = slotsByQueue.computeIfAbsent(queueName, name -> new Semaphore(maxConcurrency));
+        // 手动确认和延时消息在上批完成前仍可能被读到，必须等所有名额归还。
+        int required = delay || AckMode.MAUAL.equals(ackMode) ? maxConcurrency : 1;
         while (isRunning()) {
+            int reserved = 0;
             try {
-                //获取已经到时间要执行的任务  本地消息的数量相当于本地偏移量   localMessages.size()是指从这个位置之后开始啦
+                if (!slots.tryAcquire(required, GLOBAL_CONFIG.getTaskTimeout(), TimeUnit.MILLISECONDS)) {
+                    log.warn("RedisMQ waiting for consumers queue={} available={}", queueName, slots.availablePermits());
+                    continue;
+                }
+                reserved = required + slots.drainPermits();
                 long pullTime = System.currentTimeMillis();
-                
-                futures.removeIf(Future::isDone);
-                
-                int pullSize = super.maxConcurrency - futures.size();
-                
-                //说明消费队列已经满了 等待所有任务消费完成，然后再继续拉取消息.后面优化加个最长等待时间。是针对每个任务的。可以动态控制。如果超时的话任务就取消丢弃。
-                if (pullSize <= 0) {
-                    pullSize = waitConsume(futures, GLOBAL_CONFIG.getTaskTimeout(), true);
-                   
-                }
-                //延时队列的offset可能是一样的，必须等待执行完成后才能获取下一次的消息
-                if (delay || ackMode.equals(AckMode.MAUAL)){
-                    if (futures.size() >0 ){
-                        pullSize = waitConsume(futures, GLOBAL_CONFIG.getTaskTimeout(), true);
-                    }
-                }
-                
-                List<Message> messages = redisMQClientUtil.pullMessage(queueName, 0,pullTime, 0, pullSize);
+                List<Message> messages = redisMQClientUtil.pullMessage(queueName, 0, pullTime, 0, reserved);
                 if (CollectionUtils.isEmpty(messages)) {
                 
                     //响应中断
                     if (!isRunning()) {
                         return delayTimes;
                     }
-                    //如果消费未完成 等待消费完成，然后再继续拉取消息.  只有手动消费模式才需要
-                    if (futures.size() > 0 && ackMode.equals(AckMode.MAUAL)) {
-                        waitConsume(futures, GLOBAL_CONFIG.getTaskWaitTime(), false);
-                        continue;
-                    }
-                    
                     if (delay) {
                         //如果没有数据获取头部数据100条的时间.加入时间轮.到点的时候再过来取真实数据
                         List<Pair<Message, Double>> pairs = redisMQClientUtil
@@ -205,14 +193,24 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
                 }
                 
                 for (RedisListenerCallable callableInvoke : callableInvokes) {
-                    Future<Boolean> submit = work.submit(callableInvoke);
-                    futures.add(submit);
+                    work.execute(() -> {
+                        try {
+                            callableInvoke.call();
+                        } catch (RuntimeException e) {
+                            log.error("RedisMQ consumer failed queue={}", queueName, e);
+                        } finally {
+                            slots.release();
+                        }
+                    });
+                    reserved--;
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (Throwable e) {
                 if (isRunning()) {
-                    //报错需要  semaphore.release();
                     log.error("redisMQ pop error", e);
-                    if (e.getMessage().contains("WRONGTYPE Operation against a key holding the wrong kind of value")) {
+                    if (e.getMessage() != null && e.getMessage().contains("WRONGTYPE Operation against a key holding the wrong kind of value")) {
                         log.error("redisMQ [ERROR] queue not is zset type。 cancel pop");
                         stop();
                     }
@@ -220,35 +218,18 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
                         Thread.sleep(5000L);
                     } catch (InterruptedException ex) {
                         Thread.currentThread().interrupt();
+                        break;
                     }
+                }
+            } finally {
+                // 拉空、过滤消息或拉取异常时，归还没有交给消费任务的名额。
+                if (reserved > 0) {
+                    slots.release(reserved);
                 }
             }
         }
         return delayTimes;
     }
-    
-    /**
-     * 等待消费任务完成
-     *
-     * @return int
-     */
-    private int waitConsume(List<Future<Boolean>> futures, long milliseconds, boolean timeoutDrop) {
-        for (Future<Boolean> future : futures) {
-            try {
-                Boolean aBoolean = future.get(milliseconds, TimeUnit.MILLISECONDS);
-            } catch (Exception e) {
-                log.error("redisMQ waitConsume error", e);
-            }
-        }
-      
-        if (timeoutDrop) {
-            futures.removeIf(Future::isDone);
-        }
-        int pullSize;
-        pullSize = super.maxConcurrency;
-        return pullSize;
-    }
-    
     
     @Override
     public void repush() {
@@ -311,7 +292,11 @@ public class RedisMQListenerContainer extends AbstractMessageListenerContainer {
                     if (CollectionUtils.isEmpty(virtualQueues)) {
                         return;
                     }
-                    for (String virtualQueue : INVOKE_VIRTUAL_QUEUES) {
+                    // 只续当前容器分到且正在拉取的虚拟队列。
+                    for (String virtualQueue : virtualQueues) {
+                        if (!INVOKE_VIRTUAL_QUEUES.contains(virtualQueue)) {
+                            continue;
+                        }
                         String lua = "if (redis.call('exists', KEYS[1]) == 1) then " + "redis.call('expire', KEYS[1],"
                                 + GLOBAL_CONFIG.virtualLockTime + "); " + "return 1; " + "end; " + "return 0;";
                         try {
